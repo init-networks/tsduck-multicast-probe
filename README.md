@@ -8,9 +8,6 @@ Cada stream monitoreado corre como una instancia independiente de systemd que
 analiza el transporte en tiempo real según **ETSI TR 101 290** y publica las
 métricas en InfluxDB.
 
-> **Estado:** en producción, monitoreando >150 streams simultáneos sobre
-> hardware de ~USD 80 por sonda.
-
 <!-- TODO: screenshot del dashboard de Grafana acá -->
 
 ---
