@@ -14,14 +14,7 @@ métricas en InfluxDB.
 
 ## El problema
 
-En una red que transporta televisión sobre IP, el momento en que te enterás de
-que un canal se degradó suele ser el momento en que llama el cliente. Los
-síntomas —microcortes, pixelado, pérdida de audio— aparecen mucho antes en la
-capa de transporte, como errores de continuidad, pérdida de PAT/PMT o jitter de
-llegada de paquetes.
-
-TR 101 290 define exactamente ese conjunto de indicadores. Lo único que hace
-falta es medirlos de forma continua y en el punto correcto de la red.
+La degradación de un servicio de video sobre IP suele detectarse de forma reactiva, a partir del reclamo del abonado. Sin embargo, las manifestaciones perceptibles en la capa de presentación —congelamiento de imagen, artefactos de compresión, pérdida de audio— constituyen la etapa final de un proceso de degradación que resulta observable con anterioridad en la capa de transporte.
 
 ## Por qué TSDuck
 
