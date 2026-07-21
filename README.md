@@ -1,32 +1,64 @@
-# Sonda de monitoreo multicast con Raspberry Pi + TSDuck
+# Sonda de monitoreo de servicios multicast basada en TSDuck
 
-Sonda de bajo costo para monitorear la calidad de servicios de video sobre IP
-multicast (MPEG-TS), basada en una Raspberry Pi, [TSDuck](https://tsduck.io/) y
-un stack InfluxDB + Grafana.
+Implementación de una sonda de monitoreo continuo para servicios de video sobre
+IP multicast (MPEG-TS), construida sobre hardware de propósito general
+(Raspberry Pi), el analizador [TSDuck](https://tsduck.io/) y una plataforma de
+series temporales InfluxDB + Grafana.
 
-Cada stream monitoreado corre como una instancia independiente de systemd que
-analiza el transporte en tiempo real según **ETSI TR 101 290** y publica las
-métricas en InfluxDB.
+Cada servicio monitoreado se instancia como una unidad independiente de systemd
+que analiza el flujo de transporte en tiempo real y exporta las métricas
+resultantes al backend de series temporales.
 
-<!-- TODO: screenshot del dashboard de Grafana acá -->
+<!-- TODO: captura del dashboard de Grafana -->
 
 ---
 
 ## El problema
 
-La degradación de un servicio de video sobre IP suele detectarse de forma reactiva, a partir del reclamo del abonado. Sin embargo, las manifestaciones perceptibles en la capa de presentación —congelamiento de imagen, artefactos de compresión, pérdida de audio— constituyen la etapa final de un proceso de degradación que resulta observable con anterioridad en la capa de transporte.
+La degradación de un servicio de video sobre IP suele detectarse de forma
+reactiva, a partir del reclamo del abonado. Las manifestaciones perceptibles
+—congelamiento de imagen, artefactos de compresión, pérdida de audio—
+constituyen la etapa final de un proceso observable con anterioridad en la capa
+de transporte.
 
-## Por qué TSDuck
+El contador de continuidad (*continuity counter*) del MPEG-TS es un campo de
+cuatro bits que se incrementa en cada paquete de un mismo PID. Su discontinuidad
+indica pérdida, duplicación o reordenamiento de paquetes en la red de
+transporte, y constituye el indicador de Prioridad 1 de la norma ETSI TR 101 290
+con mayor correlación directa con la degradación percibida en servicios
+distribuidos sobre IP.
 
-- Analiza MPEG-TS a nivel de transporte, no de contenido: no hay que decodificar
-  video, y por eso una Raspberry Pi alcanza y sobra.
-- Trae salida nativa a InfluxDB (`-P influx`), así que no hay parsers propios ni
-  scripts intermedios que mantener.
-- Arquitectura de pipeline (`-I` entrada, `-P` procesadores, `-O` salida) que se
-  configura entera desde la línea de comandos, lo que la hace trivialmente
-  parametrizable desde systemd.
+La presente implementación instrumenta este indicador de forma continua sobre
+los servicios multicast transportados, en un punto de medición topológicamente
+representativo de la red de distribución.
 
-## Arquitectura
+## Selección de la herramienta de análisis
+
+La implementación adopta TSDuck sobre la base de los siguientes criterios:
+
+- **Análisis en capa de transporte.** El procesamiento opera sobre la estructura
+  del MPEG-TS sin decodificación de los flujos elementales de audio y video, lo
+  que reduce la demanda computacional en órdenes de magnitud respecto de una
+  solución basada en decodificación y habilita el despliegue sobre hardware de
+  propósito general de bajo costo.
+
+- **Integración nativa con la plataforma de series temporales.** El complemento
+  de salida `influx` exporta las métricas directamente al backend InfluxDB.
+
+- **Extensibilidad del alcance de análisis.** La detección de errores de
+  continuidad constituye la línea de base de la implementación. La arquitectura
+  de complementos permite incorporar el resto del conjunto de indicadores de
+  TR 101 290 —variación de PCR, integridad de tablas de programa, intervalo de
+  llegada entre paquetes— sin modificar la topología de la solución ni el modelo
+  de despliegue.
+
+- **Arquitectura de procesamiento en cadena.** El modelo de complementos de
+  entrada (`-I`), procesamiento (`-P`) y salida (`-O`) se especifica íntegramente
+  por línea de comandos, lo que permite parametrizar la cadena de análisis
+  mediante variables de entorno e instanciar la unidad de servicio de forma
+  declarativa, sin duplicación de configuración entre servicios monitoreados.
+
+## Arquitectura de la solución
 
 ```
   Red multicast
@@ -37,7 +69,7 @@ La degradación de un servicio de video sobre IP suele detectarse de forma react
  │  Raspberry Pi               │
  │                             │
  │  eth0  ── interfaz servicio │──► tsp@stream1 ─┐
- │  eth1  ── interfaz mgmt     │    tsp@stream2 ─┤
+ │  eth1  ── interfaz gestión  │    tsp@stream2 ─┤
  │                             │    tsp@streamN ─┤
  │  telegraf (salud del host) ─────────────────  ┤
  └─────────────────────────────┘                 │
@@ -48,46 +80,60 @@ La degradación de un servicio de video sobre IP suele detectarse de forma react
                                             Grafana
 ```
 
-Dos interfaces separadas a propósito: `eth0` (o una subinterfaz VLAN) recibe el
-tráfico multicast, `eth1` queda para administración. Ver
-[Nota sobre rp_filter](#nota-sobre-rp_filter) más abajo, porque esta separación
-tiene una consecuencia que rompe la sonda de forma poco obvia.
+La separación en dos interfaces responde a la segregación entre el plano de
+servicio y el plano de gestión: `eth0` —o una subinterfaz VLAN sobre ella—
+recibe exclusivamente el tráfico multicast bajo análisis, mientras que `eth1`
+provee el acceso administrativo al equipo. Esta separación tiene implicancias
+sobre el reenvío de paquetes en el kernel que se detallan en
+[Consideraciones sobre el plano de recepción](#consideraciones-sobre-el-plano-de-recepción).
 
 ---
 
-## Instalación
+## Procedimiento de instalación
 
 ### 1. Sistema base
 
-Grabar **Raspberry Pi OS Lite (64 bits)** con Raspberry Pi Imager y actualizar:
+Generar la imagen de **Raspberry Pi OS Lite (64 bits)** sobre la tarjeta microSD
+mediante Raspberry Pi Imager. Actualizar los repositorios y el sistema:
 
 ```bash
 sudo apt update && sudo apt upgrade -y
 ```
 
-### 2. Hostname
+### 2. Configuración de hostname
 
-El hostname se usa como tag en las métricas (`--tag probe=%H`), así que conviene
-que sea descriptivo del sitio donde está la sonda.
+El hostname se propaga como etiqueta en las métricas exportadas
+(`--tag probe=%H`), por lo que debe identificar unívocamente el sitio de
+emplazamiento de la sonda.
+
+Deshabilitar la sobrescritura por parte de cloud-init en `/etc/cloud/cloud.cfg`:
+
+```yaml
+preserve_hostname: true
+```
+
+Asignar el nombre y actualizar la resolución local:
 
 ```bash
-# Evitar que cloud-init lo sobrescriba
-echo "preserve_hostname: true" | sudo tee -a /etc/cloud/cloud.cfg
-
 sudo hostnamectl set-hostname sonda-sitio-01
 sudo sed -i 's/raspberrypi/sonda-sitio-01/g' /etc/hosts
 ```
 
-### 3. Red
+### 3. Configuración de red
 
-Conectar el adaptador USB-Ethernet (será `eth1`) y listar lo que haya:
+Conectar el adaptador USB-Ethernet, que será enumerado como `eth1`. Listar las
+conexiones preexistentes y eliminar las asociadas a los dispositivos a
+configurar:
 
 ```bash
 sudo nmcli connection show
-sudo nmcli connection delete netplan-eth0   # si existe
+sudo nmcli connection delete netplan-eth0
 ```
 
-**Interfaz de servicio (`eth0`)** — sin gateway, es solo para recibir multicast:
+#### Interfaz de servicio
+
+Se configura sin gateway, dado que su única función es la recepción del tráfico
+multicast:
 
 ```bash
 sudo nmcli con add con-name "static-eth0" ifname eth0 type ethernet \
@@ -95,7 +141,8 @@ sudo nmcli con add con-name "static-eth0" ifname eth0 type ethernet \
 sudo nmcli connection up "static-eth0"
 ```
 
-Si el servicio llega etiquetado (ejemplo, VLAN 100):
+En caso de que el servicio se transporte etiquetado (a modo de ejemplo,
+VID 100), la dirección debe asignarse sobre una subinterfaz VLAN:
 
 ```bash
 sudo nmcli con add type vlan con-name static-eth0.100 \
@@ -105,7 +152,7 @@ sudo nmcli con mod static-eth0.100 \
 sudo nmcli con up static-eth0.100
 ```
 
-**Interfaz de administración (`eth1`)** — esta sí lleva gateway:
+#### Interfaz de gestión
 
 ```bash
 sudo nmcli con add con-name "static-eth1" ifname eth1 type ethernet \
@@ -113,36 +160,35 @@ sudo nmcli con add con-name "static-eth1" ifname eth1 type ethernet \
 sudo nmcli connection up "static-eth1"
 ```
 
-#### Nota sobre `rp_filter`
+#### Consideraciones sobre el plano de recepción
 
-Con dos interfaces en subredes distintas, el *reverse path filtering* estricto
-de Linux puede descartar el tráfico multicast entrante por `eth0`, porque la
-ruta de retorno hacia el origen del stream sale por `eth1`. El síntoma es
-desconcertante: el IGMP join se ve en el switch, el grupo aparece en la tabla
-del router, y `tsp` no recibe un solo paquete.
+La configuración con interfaces en subredes distintas requiere verificar dos
+parámetros del stack IP del kernel, cuyo efecto sobre la recepción de tráfico
+multicast no resulta evidente a partir de los síntomas observados.
 
-Verificar y, si hace falta, relajarlo:
+**Reverse path filtering.** El modo estricto (`rp_filter = 1`) descarta el
+tráfico entrante por `eth0` cuando la ruta hacia el origen del flujo resuelve
+por `eth1`. El cuadro resultante es un servicio sin recepción de paquetes pese a
+que el grupo multicast figura correctamente suscripto en el equipamiento de red.
+El modo *loose* mantiene la validación de existencia de ruta sin exigir simetría
+de interfaz:
 
 ```bash
-sysctl net.ipv4.conf.eth0.rp_filter    # 1 = estricto
+sysctl net.ipv4.conf.eth0.rp_filter
 echo "net.ipv4.conf.eth0.rp_filter = 2" | sudo tee /etc/sysctl.d/99-probe.conf
 sudo sysctl --system
 ```
 
-El modo `2` (*loose*) alcanza: sigue validando que exista alguna ruta hacia el
-origen, sin exigir que sea por la misma interfaz.
-
-#### IGMP
-
-El kernel usa IGMPv3 por defecto. Si la red de acceso solo habla v2 —común en
-plataformas ASM con switches viejos—, el join se ignora silenciosamente:
+**Versión de IGMP.** El kernel emite suscripciones IGMPv3 por defecto. En
+plataformas ASM cuyo equipamiento de acceso opera IGMPv2, la suscripción es
+descartada sin generar notificación:
 
 ```bash
 echo "net.ipv4.conf.eth0.force_igmp_version = 2" | sudo tee -a /etc/sysctl.d/99-probe.conf
 sudo sysctl --system
 ```
 
-Verificar que el join efectivamente se está haciendo:
+Verificar la efectiva suscripción a los grupos:
 
 ```bash
 ip maddr show dev eth0
@@ -150,8 +196,10 @@ ip maddr show dev eth0
 
 ### 4. Sincronización horaria
 
-Sin hora correcta las métricas de jitter y de intervalo no significan nada.
-Editar `/etc/systemd/timesyncd.conf`:
+La sonda debe mantenerse sincronizada, dado que la marca temporal de las
+métricas exportadas condiciona la correlación de eventos entre sondas y con el
+resto de los sistemas de gestión. Configurar el servicio en
+`/etc/systemd/timesyncd.conf`:
 
 ```ini
 [Time]
@@ -163,32 +211,34 @@ sudo systemctl restart systemd-timesyncd
 timedatectl status
 ```
 
-### 5. TSDuck
+### 5. Instalación de TSDuck
 
-Descargar el `.deb` para Debian ARM64 desde
-[tsduck.io/tsduck-binaries](https://tsduck.io/tsduck-binaries/):
+Obtener el paquete correspondiente a Debian ARM 64 bits desde
+[tsduck.io/tsduck-binaries](https://tsduck.io/tsduck-binaries/) e instalarlo:
 
 ```bash
 wget https://github.com/tsduck/tsduck/releases/download/v3.43-4549/tsduck_3.43-4549.debian13_arm64.deb
 sudo apt install ./tsduck_3.43-4549.debian13_arm64.deb
 ```
 
-Verificar que el plugin de InfluxDB esté disponible:
+Verificar la disponibilidad del complemento de salida:
 
 ```bash
 tsp --list-plugins | grep influx
 ```
 
-### 6. Telegraf
+### 6. Instalación de Telegraf
 
-Telegraf **no** monitorea los streams —de eso se encarga TSDuck— sino la salud
-de la propia sonda: CPU, memoria, disco y temperatura. Una Pi con throttling
-térmico empieza a perder paquetes y produce falsos positivos, así que esta
-métrica no es decorativa.
+Telegraf no participa del análisis de los flujos de transporte; su función es la
+instrumentación del estado del propio equipo —utilización de CPU, memoria,
+almacenamiento y temperatura del SoC—. Esta métrica resulta necesaria para
+discriminar entre degradación del servicio monitoreado y degradación de la
+capacidad de procesamiento de la sonda, dado que el *throttling* térmico induce
+pérdidas atribuibles al equipo de medición.
 
-Instalar siguiendo el procedimiento de Debian de
-[InfluxData Downloads](https://www.influxdata.com/downloads/) y usar
-[`telegraf/telegraf.conf.example`](telegraf/telegraf.conf.example).
+Instalar según el procedimiento para Debian publicado en
+[InfluxData Downloads](https://www.influxdata.com/downloads/) y aplicar la
+configuración de [`telegraf/telegraf.conf.example`](telegraf/telegraf.conf.example).
 
 ```bash
 sudo systemctl enable --now telegraf
@@ -196,13 +246,15 @@ sudo systemctl enable --now telegraf
 
 ---
 
-## Servicios de monitoreo
+## Generación de los servicios de monitoreo
 
-El corazón del diseño: **una unidad systemd parametrizada**, una instancia por
-stream. Nada de scripts que levantan procesos en background ni de un `tsp` por
-archivo de servicio.
+El monitoreo se implementa mediante una unidad de systemd parametrizada, con una
+instancia por servicio monitoreado. Este modelo evita tanto la proliferación de
+archivos de unidad como la gestión de procesos en segundo plano por fuera del
+supervisor del sistema, y delega en systemd el reinicio ante falla y el arranque
+ordenado respecto de la disponibilidad de red.
 
-### La unidad
+### Unidad de servicio
 
 `/etc/systemd/system/tsp@.service`:
 
@@ -223,7 +275,7 @@ ExecStart=/usr/bin/tsp --verbose \
   -O drop \
   -P influx --host-url ${INFLUX_URL} --token ${INFLUX_TOKEN} \
      --org ${INFLUX_ORG} --bucket ${INFLUX_BUCKET} \
-     --tr-101-290 --iat --interval 60 \
+     --interval 60 \
      --tag probe=%H --tag "tuner=${PROVIDER}-${SOCKET}"
 Restart=always
 RestartSec=5
@@ -232,13 +284,14 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-### Configuración: común vs. por instancia
+### Segregación de la configuración
 
-systemd admite múltiples `EnvironmentFile=`, y conviene aprovecharlo. Las
-credenciales van una sola vez, en un archivo con permisos restrictivos; lo que
-varía por stream va aparte.
+systemd admite la declaración de múltiples directivas `EnvironmentFile=`, lo que
+permite separar los parámetros comunes a todas las instancias de aquellos
+específicos de cada servicio monitoreado. Las credenciales de acceso al backend
+se declaran una única vez, en un archivo con permisos restrictivos.
 
-`/etc/tsp/common.conf` — **modo 0600, root:root**:
+`/etc/tsp/common.conf` — modo 0600, propietario `root:root`:
 
 ```bash
 INFLUX_URL=http://10.0.0.20:8086/
@@ -248,12 +301,14 @@ INFLUX_BUCKET=probe
 LOCAL_ADDR=198.51.100.10
 ```
 
-`/etc/tsp/instances/stream1.conf` — uno por stream:
+`/etc/tsp/instances/stream1.conf` — un archivo por servicio monitoreado:
 
 ```bash
 SOCKET=233.252.0.1:5000
 PROVIDER=proveedor-a
 ```
+
+Habilitación:
 
 ```bash
 sudo mkdir -p /etc/tsp/instances
@@ -262,79 +317,62 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tsp@stream1
 ```
 
-Con esta separación, rotar el token de InfluxDB es editar **un** archivo y
-reiniciar las instancias, en vez de tocar 150 archivos idénticos. Si ya tenés
-sondas desplegadas con el token repetido en cada `.conf`, vale la pena migrar
-antes de que la cantidad crezca.
+La consecuencia operativa de esta segregación es que la rotación del token de
+acceso al backend requiere la modificación de un único archivo, con
+independencia de la cantidad de servicios monitoreados por la sonda.
 
-### Sobre `--buffer-size 20000000`
+### Dimensionamiento del buffer de recepción
 
-20 MB no es un número mágico. Es aproximadamente el resultado de:
+El parámetro `--buffer-size` determina la capacidad de absorción de ráfagas y de
+los intervalos en que el proceso no alcanza a vaciar el socket de recepción. Su
+dimensionamiento se deriva del caudal del flujo y del intervalo de
+indisponibilidad que se pretende tolerar:
 
 ```
-bitrate del stream (bits/s) ÷ 8 × segundos de burst a absorber
+buffer (bytes) = bitrate (bits/s) / 8 × intervalo a absorber (s)
 ```
 
-Para un stream de HD a ~8 Mbps, 20 MB dan unos 20 segundos de margen. El buffer
-absorbe ráfagas y momentos en que el proceso no llega a leer el socket (por
-ejemplo, durante throttling térmico). Demasiado chico produce pérdidas que se
-reportan como errores del stream cuando en realidad son de la sonda; demasiado
-grande desperdicia memoria, que en una Pi con muchas instancias importa.
-
-Si monitoreás streams de bitrate muy distinto, moveló al `.conf` de instancia.
+Un dimensionamiento insuficiente introduce pérdidas atribuibles al equipo de
+medición, que se reportan indistinguibles de las pérdidas del servicio bajo
+análisis. Un dimensionamiento excesivo compromete la memoria disponible, factor
+relevante en equipos con un número elevado de instancias concurrentes. En
+escenarios con caudales heterogéneos, el parámetro debe trasladarse al archivo
+de configuración de instancia.
 
 ### Operación
 
 ```bash
-systemctl status 'tsp@*'                    # estado de todas las instancias
-journalctl -u tsp@stream1 -f                # log de una
-sudo systemctl restart 'tsp@*'              # tras rotar el token
+systemctl status 'tsp@*'
+journalctl -u tsp@stream1 -f
+sudo systemctl restart 'tsp@*'
 ```
 
 ---
 
-## Filesystem en solo lectura
+## Configuración del sistema de archivos como solo lectura
 
-Una vez configurado todo, activar el Overlay File System protege la microSD del
-desgaste por escritura. Las sondas quedan meses sin tocarse y una tarjeta muerta
-significa un viaje al sitio.
+Una vez configurados la totalidad de los servicios de monitoreo, corresponde
+habilitar el Overlay File System a fin de mitigar el desgaste de la tarjeta
+microSD por ciclos de escritura, dado que el reemplazo del medio de
+almacenamiento implica intervención presencial sobre el emplazamiento.
 
 ```bash
 sudo raspi-config
 # Performance Options -> Overlay File System -> yes
 ```
 
-Reiniciar para aplicar. Para cambios persistentes posteriores hay que
-deshabilitarlo, reiniciar, cambiar, y volver a habilitarlo. Conviene dejar los
-streams bien definidos antes de este paso.
+Es necesario reiniciar el sistema para aplicar los cambios. La aplicación
+posterior de modificaciones persistentes requiere deshabilitar la función,
+reiniciar, aplicar los cambios y volver a habilitarla.
 
 ---
 
-## Dashboard
+## Visualización
 
-En [`grafana/dashboard.json`](grafana/dashboard.json) hay un dashboard de
-ejemplo con los paneles que resultaron más útiles en operación:
+<!-- TODO: describir los paneles efectivamente implementados -->
 
-- Errores TR 101 290 por prioridad (1, 2 y 3) y por stream
-- Bitrate y su desviación respecto del nominal
-- IAT (*inter-arrival time*) máximo y desvío estándar — el mejor indicador
-  temprano de problemas de red antes de que se traduzcan en errores de TS
-- Salud de las sondas: temperatura, CPU, uptime
-
----
-
-## Costo
-
-| Componente | Aprox. |
-|---|---|
-| Raspberry Pi 4 (2 GB) | USD 45 |
-| microSD 32 GB clase A2 | USD 10 |
-| Adaptador USB-Ethernet | USD 12 |
-| Fuente + gabinete | USD 15 |
-| **Total por sonda** | **~USD 82** |
-
-Contra los equipos comerciales de análisis TR 101 290, que arrancan en el orden
-de los cinco dígitos por unidad.
+El dashboard de referencia se incluye en
+[`grafana/dashboard.json`](grafana/dashboard.json).
 
 ---
 
@@ -342,9 +380,10 @@ de los cinco dígitos por unidad.
 
 MIT.
 
-## Notas
+## Nota sobre los datos de ejemplo
 
-Todas las direcciones IP de este documento pertenecen a los rangos reservados
-para documentación (RFC 5737, RFC 6890) o a rangos privados genéricos, y los
-grupos multicast a la asignación de ejemplo de RFC 5771. Reemplazalas por las
-de tu red.
+La totalidad de las direcciones IP consignadas en este documento pertenecen a
+los rangos reservados para documentación (RFC 5737) o a rangos de
+direccionamiento privado, y los grupos multicast a la asignación de ejemplo
+definida en RFC 5771. Deben ser reemplazados por los correspondientes a cada
+implementación.
