@@ -83,10 +83,7 @@ La implementación adopta TSDuck sobre la base de los siguientes criterios:
 La separación en dos interfaces responde a la segregación entre el plano de
 servicio y el plano de gestión: `eth0` —o una subinterfaz VLAN sobre ella—
 recibe exclusivamente el tráfico multicast bajo análisis, mientras que `eth1`
-provee el acceso administrativo al equipo. Esta separación tiene implicancias
-sobre el reenvío de paquetes en el kernel que se detallan en
-[Consideraciones sobre el plano de recepción](#consideraciones-sobre-el-plano-de-recepción).
-
+provee el acceso administrativo al equipo.
 ---
 
 ## Procedimiento de instalación
@@ -158,40 +155,6 @@ sudo nmcli con up static-eth0.100
 sudo nmcli con add con-name "static-eth1" ifname eth1 type ethernet \
   ip4 10.0.0.10/29 gw4 10.0.0.9
 sudo nmcli connection up "static-eth1"
-```
-
-#### Consideraciones sobre el plano de recepción
-
-La configuración con interfaces en subredes distintas requiere verificar dos
-parámetros del stack IP del kernel, cuyo efecto sobre la recepción de tráfico
-multicast no resulta evidente a partir de los síntomas observados.
-
-**Reverse path filtering.** El modo estricto (`rp_filter = 1`) descarta el
-tráfico entrante por `eth0` cuando la ruta hacia el origen del flujo resuelve
-por `eth1`. El cuadro resultante es un servicio sin recepción de paquetes pese a
-que el grupo multicast figura correctamente suscripto en el equipamiento de red.
-El modo *loose* mantiene la validación de existencia de ruta sin exigir simetría
-de interfaz:
-
-```bash
-sysctl net.ipv4.conf.eth0.rp_filter
-echo "net.ipv4.conf.eth0.rp_filter = 2" | sudo tee /etc/sysctl.d/99-probe.conf
-sudo sysctl --system
-```
-
-**Versión de IGMP.** El kernel emite suscripciones IGMPv3 por defecto. En
-plataformas ASM cuyo equipamiento de acceso opera IGMPv2, la suscripción es
-descartada sin generar notificación:
-
-```bash
-echo "net.ipv4.conf.eth0.force_igmp_version = 2" | sudo tee -a /etc/sysctl.d/99-probe.conf
-sudo sysctl --system
-```
-
-Verificar la efectiva suscripción a los grupos:
-
-```bash
-ip maddr show dev eth0
 ```
 
 ### 4. Sincronización horaria
